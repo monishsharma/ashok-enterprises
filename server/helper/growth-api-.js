@@ -182,7 +182,7 @@ export const calcualteCustomerTotals = (invoices) => {
   };
 
   invoices.forEach((inv) => {
-   const rawCustomer = [
+    const rawCustomer = [
       inv?.buyerDetail?.customerName,
       inv?.buyerDetail?.customer,
       inv?.buyerDetail?.name,
@@ -357,7 +357,7 @@ export const getItemBreakdown = (invoices, orderTypeOptions) => {
     const orderType = orderTypeOptions.find(
       (opt) => (opt._id == orderTypeId || opt.type.toLowerCase() == orderTypeId.toLowerCase()),
     );
-    const type =orderType?.type || "";
+    const type = orderType?.type || "";
     const amount = parseFloat(inv.goodsDescription.Total || 0);
     const items = inv.goodsDescription.items || [];
     const totalItemQty = items.reduce(
@@ -506,6 +506,7 @@ export const getRollerBreakdown = async ({
   company,
   month,
   year,
+  orderTypeOptions = []
 }) => {
   const m = Number(month);
   const y = Number(year);
@@ -518,6 +519,11 @@ export const getRollerBreakdown = async ({
 
   const fyStart = `${fyStartYear}-04-01`;
   const fyEnd = `${fyStartYear + 1}-04-01`;
+
+  const rollerTypeId = orderTypeOptions.find(
+    (item) => item.type?.toLowerCase() === "roller"
+  )?._id?.toString();
+
 
   const validRollerMatch = {
     "goodsDescription.items.size": {
@@ -596,7 +602,9 @@ export const getRollerBreakdown = async ({
     {
       $match: {
         company,
-        "buyerDetail.orderType": "Roller",
+        "buyerDetail.orderType": {
+           $in: ["Roller", rollerTypeId],
+        },
         "invoiceDetail.invoiceDate": {
           $gte: fyStart,
           $lt: fyEnd,

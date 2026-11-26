@@ -199,6 +199,7 @@ router.get("/get/invoice/report/:company", async (req, res) => {
         company,
         month,
         year,
+        orderTypeOptions
       }),
 
       calculateYearlyPayment({
