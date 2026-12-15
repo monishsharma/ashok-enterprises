@@ -355,7 +355,6 @@ router.get("/invoice/list/unpaid", async (req, res) => {
     // ----------------------------------------------------
     const fyStart = new Date(selectedYear, 3, 1); // Apr 1st
     const fyEnd = new Date(selectedYear + 1, 2, 31, 23, 59, 59); // Mar 31 next year
-
     yearly = await invoiceCollection
       .find({
         company,
@@ -908,11 +907,35 @@ router.get("/generate-pdf/:id/:downloadOriginal", async (req, res) => {
 
 router.post("/generate-csv", async (req, res) => {
   const { month, year, company, GST, forUnpaid: unpaid } = req.query;
-  const unpaidInvoicesList = req.body;
+  let unpaidInvoicesList;
+  let unpaidInvoicestartDate; let unpaidInvoiceEndDate;
   const forGST = GST === "true";
   const forUnpaid = unpaid === "true";
-  if (!month || !year) {
+  if (!year) {
     return res.status(400).json({ error: "Month and year are required." });
+  }
+
+  if (forUnpaid) {
+
+    if (month !== "undefined") {
+      unpaidInvoicestartDate = new Date(`${year}-${month}-01`);
+      unpaidInvoiceEndDate = new Date(unpaidInvoicestartDate);
+      unpaidInvoiceEndDate.setMonth(unpaidInvoiceEndDate.getMonth() + 1);
+    } else {
+        unpaidInvoicestartDate = new Date(year, 3, 1); // Apr 1st
+        unpaidInvoiceEndDate = new Date(year + 1, 2, 31, 23, 59, 59);
+    }
+    try {
+      unpaidInvoicesList = await db.collection(collectionName)
+      .find({
+        company,
+        paid: false,
+        invoiceDate: { $gte: unpaidInvoicestartDate, $lte: unpaidInvoiceEndDate },
+      })
+      .toArray();
+    } catch(error) {
+
+    }
   }
 
   const startDate = new Date(`${year}-${month}-01`);
@@ -947,7 +970,7 @@ router.post("/generate-csv", async (req, res) => {
       `attachment; filename=${company.toUpperCase()} ${getFileName({
         forGST,
         forUnpaid,
-      })} ${monthLabel} ${year}.csv`,
+      })} ${monthLabel || ""} ${year}.csv`,
     );
     res.setHeader("Content-Type", "text/csv");
 
