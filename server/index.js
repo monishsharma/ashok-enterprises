@@ -8,9 +8,11 @@ import Billing from "./routes/billing/invoice-config/index.js";
 import PurchaseOrder from "./routes/purchase-order/index.js"
 import Quotation from "./routes/quotation/index.js"
 import Transaction from "./routes/transaction/index.js"
+// import Ledger from "./routes/ledger/index.js"
 import ASN from "./routes/ASN/index.js"
+import Payment from "./routes/payment/index.js"
 import { cron } from "./controller.js";
-import {fetchETimeOfficeDataCron} from "./eTimeOfficeCron.js"
+// import {fetchETimeOfficeDataCron} from "./eTimeOfficeCron.js"
 import path from "path";
 import { fileURLToPath } from "url";
 import { connectToDB } from "./db/connection.js";
@@ -43,7 +45,9 @@ const startServer = async () => {
   app.use("/ASN", ASN)
   app.use("/quotation", Quotation)
   app.use("/transaction", Transaction)
-app.use("/config", Config);
+  // app.use("/ledger", Ledger);
+  app.use("/config", Config);
+  app.use("/payment", Payment);
 
   app.get("/health", (req, res) => {
     res.send("OK");

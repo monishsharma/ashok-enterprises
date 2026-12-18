@@ -1,6 +1,5 @@
 import express from "express";
-import InvoiceConfig from "./schema.js";
-import { db } from "../../../db/connection.js";
+import { db, client } from "../../../db/connection.js";
 import ejs from "ejs";
 import path from "path";
 import ExcelJS from "exceljs";
@@ -11,14 +10,11 @@ const router = express.Router();
 import { ToWords } from "to-words";
 import fs from "fs";
 import { format } from "@fast-csv/format";
-import xlsx from "xlsx";
-import crypto from "crypto";
 import {
   getCsvBody,
   getCSVHeader,
   getFileName,
 } from "../../../helper/csv-helper.js";
-import { get } from "http";
 import {
   calcualteCustomerTotals,
   calculateFYSales,
@@ -44,6 +40,22 @@ import { checkExistingInvoice, createLedger, createTransaction, updateInvoiceNum
 import { injectId } from "../../../helper/vendor.js";
 import { sealTemplate } from "../../../helper/sealTemplate.js";
 import { addB2BSheet, addHsnSheet } from "../../../helper/gst-report-helper.js";
+
+import {
+  decodePaymentFile,
+  checkDuplicateFile,
+  parsePaymentFile,
+  groupPaymentRows,
+  validatePaymentGroups,
+  fetchMatchingInvoices,
+  classifyPayments,
+  preparePaymentDocuments,
+  validatePaymentDocuments,
+  prepareInvoiceUpdates,
+  validateDuplicateInvoices,
+  prepareImportDocument,
+  savePaymentImport,
+} from "../../../helper/paymentHelper.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -518,7 +530,7 @@ router.post("/invoice", async (req, res) => {
 
   try {
     // Check for duplicate invoice number
-    const isInvoiceExist = await checkExistingInvoice({invoiceData: data, collectionName});
+    const isInvoiceExist = await checkExistingInvoice({ invoiceData: data, collectionName });
 
     if (isInvoiceExist) {
       return res.status(400).json({
@@ -535,15 +547,15 @@ router.post("/invoice", async (req, res) => {
 
     // update Invoice Number
 
-    await updateInvoiceNumber({invoiceData: data});
+    await updateInvoiceNumber({ invoiceData: data });
 
     // create ledger entry if customer doesn't exist
 
-    const ledger = await createLedger({invoiceData: data});
+    const ledger = await createLedger({ invoiceData: data });
 
     // CREATE TRANSACTION
 
-    await createTransaction({invoiceData: data,ledgerId: ledger._id});
+    await createTransaction({ invoiceData: data, ledgerId: ledger._id });
 
     res.status(201).json({ message: "Invoice saved", id: data._id });
   } catch (error) {
@@ -553,227 +565,52 @@ router.post("/invoice", async (req, res) => {
 });
 
 router.patch("/update/invoice/:id", async (req, res) => {
-  if (!req.params.id || !ObjectId.isValid(req.params.id)) {
-    return res.status(400).json({ error: "Invalid invoice id" });
-  }
-  const id = new ObjectId(req.params.id);
-  const payload = req.body || {};
-  const { company } = payload;
-  if (payload._id) delete payload._id;
-  // keep invoiceDate if you need it on invoice doc (optional)
-  if (payload.invoiceDetail && payload.invoiceDetail.invoiceDate) {
-    payload.invoiceDate = new Date(payload.invoiceDetail.invoiceDate);
-  }
-
-  const invoicesCol = db.collection(collectionName);
-  const paymentCol = db.collection("payment");
-
   try {
-    // fetch existing invoice
-    const existing = await invoicesCol.findOne({ _id: id });
-    if (!existing) return res.status(404).json({ error: "Invoice not found" });
-
-    // minimal merge: set only provided top-level keys (prevents wiping nested objects)
-    const setDoc = {};
-    for (const k of Object.keys(payload || {})) {
-      if (k === "_id") continue;
-      setDoc[k] = payload[k];
-    }
-    if (Object.keys(setDoc).length > 0) {
-      await invoicesCol.updateOne({ _id: id }, { $set: setDoc });
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({
+        error: "Invalid invoice id",
+      });
     }
 
-    // get reference number (prefer payload, fallback to existing)
-    const refNo = String(
-      (payload.invoiceDetail && payload.invoiceDetail.invoiceNO) ||
-        (existing.invoiceDetail && existing.invoiceDetail.invoiceNO) ||
-        "",
+    const id = new ObjectId(req.params.id);
+    const payload = { ...req.body };
+
+    delete payload._id;
+
+    if (payload.invoiceDetail?.invoiceDate) {
+      payload.invoiceDate = new Date(
+        payload.invoiceDetail.invoiceDate
+      );
+    }
+
+    const invoicesCol = db.collection(collectionName);
+
+    const result = await invoicesCol.updateOne(
+      { _id: id },
+      { $set: payload }
     );
 
-    if (!refNo) {
-      const updatedInvoice = await invoicesCol.findOne({ _id: id });
-      return res
-        .status(200)
-        .json({ message: "Invoice saved (no refNo)", invoice: updatedInvoice });
+    if (!result.matchedCount) {
+      return res.status(404).json({
+        error: "Invoice not found",
+      });
     }
 
-    // ---- IMPORTANT: use UTC-midnight for day buckets to avoid timezone drift ----
-    const now = new Date();
-    const dayStartUtc = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
-    );
-    const nextDayUtc = new Date(dayStartUtc);
-    nextDayUtc.setUTCDate(dayStartUtc.getUTCDate() + 1);
-    const dayStartUtcTs = dayStartUtc.getTime();
+    const updatedInvoice = await invoicesCol.findOne({
+      _id: id,
+    });
 
-    const paymentAmount = Number(
-      payload?.paymentAmount ?? existing?.paymentAmount ?? 0,
-    );
-    const invoiceAmountRaw =
-      payload?.goodsDescription?.Total ??
-      payload?.goodsDescription?.total ??
-      existing?.goodsDescription?.Total ??
-      existing?.goodsDescription?.total ??
-      0;
-    const invoiceAmount = Number(invoiceAmountRaw || 0);
+    return res.status(200).json({
+      message: "Invoice saved",
+      invoice: updatedInvoice,
+    });
 
-    const newUpdateObj = {
-      referenceNumber: refNo,
-      paidAmount: Number.isFinite(paymentAmount) ? paymentAmount : 0,
-      invoiceAmount: Number.isFinite(invoiceAmount) ? invoiceAmount : 0,
-      bulkUpload: false,
-      source: "individual",
-      updatedAt: new Date(),
-    };
-
-    // Determine paid flag from payload or existing invoice
-    const paidFlag =
-      typeof payload.paid !== "undefined"
-        ? Boolean(payload.paid)
-        : Boolean(existing.paid);
-
-    if (company === "ASHOK") {
-      if (paidFlag) {
-        // SELECTIVE CLEANUP: remove previous individual entries from other UTC-day docs (keep bulk)
-        const docsWithIndividual = await paymentCol
-          .find({
-            "updates.referenceNumber": refNo,
-            "updates.bulkUpload": { $in: [false, null] },
-          })
-          .toArray();
-
-        for (const doc of docsWithIndividual) {
-          const docDate = doc.date ? new Date(doc.date) : null;
-          const docDayStartUtcTs = docDate
-            ? Date.UTC(
-                docDate.getUTCFullYear(),
-                docDate.getUTCMonth(),
-                docDate.getUTCDate(),
-              )
-            : null;
-
-          // remove only if it's not the same UTC day as today
-          if (docDayStartUtcTs !== null && docDayStartUtcTs !== dayStartUtcTs) {
-            await paymentCol.updateOne(
-              { _id: doc._id },
-              {
-                $pull: {
-                  updates: { referenceNumber: refNo, bulkUpload: false },
-                },
-              },
-            );
-
-            // delete the doc if updates array became empty
-            const refreshed = await paymentCol.findOne({ _id: doc._id });
-            if (
-              !refreshed ||
-              !Array.isArray(refreshed.updates) ||
-              refreshed.updates.length === 0
-            ) {
-              await paymentCol.deleteOne({ _id: doc._id });
-            }
-          }
-        }
-
-        // FIND existing payment doc for the SAME UTC DAY using range
-        const todayDoc = await paymentCol.findOne({
-          date: { $gte: dayStartUtc, $lt: nextDayUtc },
-        });
-
-        if (!todayDoc) {
-          // create today's UTC-bucket and push the update (date set to UTC-midnight)
-          await paymentCol.updateOne(
-            { date: dayStartUtc },
-            {
-              $setOnInsert: {
-                date: dayStartUtc,
-                createdAt: new Date(),
-                bulkUpload: false,
-              },
-              $push: { updates: newUpdateObj },
-            },
-            { upsert: true },
-          );
-        } else {
-          // push/update inside the found doc (safe: won't change doc.date)
-          const existingEntry = (todayDoc.updates || []).find(
-            (u) => String(u.referenceNumber) === refNo,
-          );
-
-          if (!existingEntry) {
-            await paymentCol.updateOne(
-              { _id: todayDoc._id },
-              { $push: { updates: newUpdateObj } },
-            );
-          } else {
-            const amountsDiffer =
-              Number(existingEntry.paidAmount || 0) !==
-                Number(newUpdateObj.paidAmount || 0) ||
-              String(existingEntry.invoiceAmount || "") !==
-                String(newUpdateObj.invoiceAmount || "");
-
-            if (existingEntry.bulkUpload && amountsDiffer) {
-              // preserve bulk entry and append individual correction
-              await paymentCol.updateOne(
-                { _id: todayDoc._id },
-                { $push: { updates: newUpdateObj } },
-              );
-            } else {
-              const identical =
-                !amountsDiffer &&
-                Boolean(existingEntry.bulkUpload) ===
-                  Boolean(newUpdateObj.bulkUpload);
-
-              if (!identical) {
-                await paymentCol.updateOne(
-                  { _id: todayDoc._id, "updates.referenceNumber": refNo },
-                  {
-                    $set: {
-                      "updates.$[u].paidAmount": newUpdateObj.paidAmount,
-                      "updates.$[u].invoiceAmount": newUpdateObj.invoiceAmount,
-                      "updates.$[u].bulkUpload": newUpdateObj.bulkUpload,
-                      "updates.$[u].updatedAt": newUpdateObj.updatedAt,
-                      "updates.$[u].source": newUpdateObj.source,
-                    },
-                  },
-                  { arrayFilters: [{ "u.referenceNumber": refNo }] },
-                );
-              }
-              // else identical -> nothing to do
-            }
-          }
-        }
-      } else {
-        // UNPAID branch: operate only on today's UTC-day doc (range)
-        const todayDoc = await paymentCol.findOne({
-          date: { $gte: dayStartUtc, $lt: nextDayUtc },
-        });
-        if (todayDoc) {
-          const updates = Array.isArray(todayDoc.updates)
-            ? todayDoc.updates
-            : [];
-          if (
-            updates.length === 1 &&
-            String(updates[0].referenceNumber) === refNo
-          ) {
-            await paymentCol.deleteOne({ _id: todayDoc._id });
-          } else {
-            await paymentCol.updateOne(
-              { _id: todayDoc._id },
-              { $pull: { updates: { referenceNumber: refNo } } },
-            );
-          }
-        }
-      }
-    }
-
-    const updatedInvoice = await invoicesCol.findOne({ _id: id });
-    return res
-      .status(200)
-      .json({ message: "Invoice saved", invoice: updatedInvoice });
   } catch (err) {
     console.error("❌ Server Error:", err);
-    return res.status(500).json({ error: "Server error" });
+
+    return res.status(500).json({
+      error: "Server error",
+    });
   }
 });
 
@@ -788,7 +625,7 @@ router.get("/generate-pdf/:id/:downloadOriginal", async (req, res) => {
     const data = await db
       .collection(collectionName)
       .findOne({ _id: new ObjectId(id) });
-      const appConfig = await db.collection("config").findOne({})
+    const appConfig = await db.collection("config").findOne({})
     if (!data) return res.status(404).send("Invoice not found");
     const companyType = data.company || "ASHOK";
     const img = companyType === "ASHOK" ? "ashok.png" : "padma1.png";
@@ -922,18 +759,18 @@ router.post("/generate-csv", async (req, res) => {
       unpaidInvoiceEndDate = new Date(unpaidInvoicestartDate);
       unpaidInvoiceEndDate.setMonth(unpaidInvoiceEndDate.getMonth() + 1);
     } else {
-        unpaidInvoicestartDate = new Date(year, 3, 1); // Apr 1st
-        unpaidInvoiceEndDate = new Date(year + 1, 2, 31, 23, 59, 59);
+      unpaidInvoicestartDate = new Date(year, 3, 1); // Apr 1st
+      unpaidInvoiceEndDate = new Date(year + 1, 2, 31, 23, 59, 59);
     }
     try {
       unpaidInvoicesList = await db.collection(collectionName)
-      .find({
-        company,
-        paid: false,
-        invoiceDate: { $gte: unpaidInvoicestartDate, $lte: unpaidInvoiceEndDate },
-      })
-      .toArray();
-    } catch(error) {
+        .find({
+          company,
+          paid: false,
+          invoiceDate: { $gte: unpaidInvoicestartDate, $lte: unpaidInvoiceEndDate },
+        })
+        .toArray();
+    } catch (error) {
 
     }
   }
@@ -1051,12 +888,12 @@ router.get("/generate-gst-report", async (req, res) => {
     return res.send(Buffer.from(buffer));
 
   } catch (err) {
-      console.error("GST Excel Error:", err);
+    console.error("GST Excel Error:", err);
 
-      res.status(500).json({
-        error: "Server error",
-      })
-    }
+    res.status(500).json({
+      error: "Server error",
+    })
+  }
 
 
 });
@@ -1272,139 +1109,142 @@ router.get("/search/invoice", async (req, res) => {
     res.status(500).json({ error: "Server error" });
   }
 });
+
 router.post("/update/payment", async (req, res) => {
   try {
     const { file, fileName } = req.body;
-    if (!file) return res.status(400).json({ error: "File is required" });
 
-    const invoiceCollection = db.collection(collectionName);
-    const paymentCollection = db.collection("payment");
+    if (!file) {
+      return res.status(400).json({
+        error: "File is required",
+      });
+    }
 
-    const buffer = Buffer.from(file, "base64");
-    const fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
+    // 1. Decode file and generate hash
+    const { buffer, fileHash } = decodePaymentFile(file);
 
-    // Fast idempotency check; also put a UNIQUE INDEX on payment.fileHash
-    const existingByHash = await paymentCollection.findOne(
-      { fileHash },
-      { projection: { fileName: 1, _id: 0 } },
-    );
-    if (existingByHash) {
+    // 2. Check duplicate upload
+    const existingFile = await checkDuplicateFile(db, fileHash);
+
+    if (existingFile) {
       return res.status(409).json({
         error: "File already uploaded (same file contents)",
-        fileName: existingByHash.fileName || null,
+        fileName: existingFile.fileName || null,
       });
     }
 
-    // Parse once (consider streaming if files can be huge)
-    const workbook = xlsx.read(buffer, { type: "buffer" });
-    const sheetName = workbook.SheetNames[0];
-    const rows = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName], {
-      defval: "",
-    });
+    // 3. Parse Excel and group payments
+    const rows = parsePaymentFile(buffer);
+    const payments = groupPaymentRows(rows);
 
-    // Filter & prepare keys
-    const entries = [];
-    for (const row of rows) {
-      if ((row["Posting Key Name"] || "").trim() !== "Invoice") continue;
-      const refNo = row["Reference Number"];
-      if (!refNo) continue;
-      const amount = Math.round(Math.abs(Number(row["Amount"] || 0)));
-      entries.push({ refNo, amount });
-    }
-    if (entries.length === 0) {
-      return res.status(400).json({ error: "No invoice rows found in file." });
+    const duplicateInvoices = validateDuplicateInvoices(payments);
+
+    if (duplicateInvoices.length > 0) {
+      return res.status(400).json({
+        error: "Duplicate invoices found in payment file",
+        duplicateInvoices,
+      });
     }
 
-    const refNos = [...new Set(entries.map((e) => e.refNo))];
+    // 4. Validate payment allocations
+    const invalidPayments = validatePaymentGroups(payments);
 
-    // Fetch all invoices in one go
-    const invoices = await invoiceCollection
-      .find(
-        { "invoiceDetail.invoiceNO": { $in: refNos } },
-        {
-          projection: {
-            "invoiceDetail.invoiceNO": 1,
-            "goodsDescription.Total": 1,
-            paid: 1,
-            invoiceDate: 1,
-            _id: 0,
-          },
-        },
-      )
-      .toArray();
+    if (invalidPayments.length > 0) {
+      return res.status(400).json({
+        error: "Payment allocation mismatch",
+        invalidPayments,
+      });
+    }
 
-    // Build a map for quick lookup
-    const byNo = new Map(
-      invoices.map((doc) => [doc.invoiceDetail.invoiceNO, doc]),
+    // 5. Fetch matching invoices
+    const { invoices, invoiceMap } = await fetchMatchingInvoices(
+      db,
+      collectionName,
+      payments
     );
 
-    const bulkOps = [];
-    const updates = [];
-    const alreadyPaid = [];
+    // 6. Classify payments
+    const {
+      newPayments,
+      skippedPayments,
+      reviewPayments,
+    } = await classifyPayments(
+      db,
+      payments,
+      invoices,
+      invoiceMap
+    );
 
-    for (const { refNo, amount } of entries) {
-      const invoice = byNo.get(refNo);
-      if (!invoice) continue; // no match in DB
+    // 7. Prepare payment documents
+    const paymentDocuments = preparePaymentDocuments(
+      newPayments,
+      invoiceMap
+    );
 
-      if (invoice.paid) {
-        alreadyPaid.push({ invoiceNo: refNo, amount });
-        continue;
-      }
+    // 8. Validate payment documents
+    const validationError = validatePaymentDocuments(
+      paymentDocuments,
+      invoiceMap
+    );
 
-      const total = Number(invoice.goodsDescription?.Total || 0);
-      const duePayment = Math.max(0, total - amount);
-
-      bulkOps.push({
-        updateOne: {
-          filter: { "invoiceDetail.invoiceNO": refNo },
-          update: {
-            $set: {
-              paid: true,
-              paymentAmount: amount,
-              bulkUpload: true,
-              duePayment,
-            },
-          },
-        },
-      });
-
-      updates.push({
-        referenceNumber: refNo,
-        paidAmount: amount,
-        invoiceAmount: total,
-        bulkUpload: true,
-        invoiceDate: invoice.invoiceDate || null,
-      });
+    if (validationError) {
+      return res.status(400).json(validationError);
     }
-
-    if (bulkOps.length === 0) {
-      // Record the attempt (optional), but respond clearly
-      return res.status(500).json({ error: "No invoices were updated" });
-    }
-
-    // Execute all updates at once
-    const bulkResult = await invoiceCollection.bulkWrite(bulkOps, {
-      ordered: false,
-    });
-
-    // Write the payment record (consider unique index: { fileHash: 1 }, unique: true)
-    await paymentCollection.insertOne({
-      updates,
-      alreadyPaid, // keep this if you want to show it later
-      date: new Date(),
-      createdAt: new Date(),
-      fileName: fileName || "",
+    // 9. Update DB
+    const invoiceBulkOps = prepareInvoiceUpdates(paymentDocuments);
+    const importDocument = prepareImportDocument({
+      fileName,
       fileHash,
+      payments,
+      newPayments,
+      skippedPayments,
+      reviewPayments,
+      paymentDocuments,
     });
 
-    return res.json({
-      message: "Bulk update completed",
-      totalUpdated: bulkResult.modifiedCount || updates.length,
-      alreadyPaidCount: alreadyPaid.length,
+    paymentDocuments.forEach(payment => {
+      payment.importId = importDocument._id;
     });
+
+    if (reviewPayments.length > 0) {
+      return res.status(409).json({
+        error: "Some payments require manual review",
+        reviewPayments,
+      });
+    }
+
+    await savePaymentImport({
+      client,
+      db,
+      collectionName,
+      importDocument,
+      paymentDocuments,
+      invoiceBulkOps,
+    });
+
+    return res.status(200).json({
+      message: "Payment uploaded successfully",
+
+      totalUpdated: invoiceBulkOps.length,
+
+      alreadyPaidCount: skippedPayments.reduce(
+        (sum, payment) => sum + payment.invoices.length,
+        0
+      ),
+
+      totalPayments: payments.length,
+      newPaymentsCount: newPayments.length,
+      skippedPaymentsCount: skippedPayments.length,
+
+      importId: importDocument._id,
+    });
+
   } catch (error) {
-    console.error("❌ Server Error:", error);
-    return res.status(500).json({ error: "Internal Server Error" });
+    console.error("Payment upload error:", error);
+
+    return res.status(500).json({
+      error: "Failed to process payment file",
+    });
   }
 });
 
@@ -1479,23 +1319,126 @@ router.get("/payment-details", async (req, res) => {
     res.status(500).json({ error: "Server error" });
   }
 });
-router.post("/duplicate/invoices", async (req, res) => {
+
+router.get("/get-payment-details", async (req, res) => {
   try {
-    await db.collection("customers").aggregate([
-      { $match: {} },
+    const { company } = req.query;
+    console.log(company)
+    if (!company) {
+      return res.status(400).json({
+        error: "Company is required"
+      });
+    }
+
+    const invoiceCollection = db.collection("invoices");
+
+    const payments = await invoiceCollection.aggregate([
       {
-        $merge: {
-          into: { db: "AEDB", coll: "customers" },
-          whenMatched: "replace",   // or "keepExisting"
-          whenNotMatched: "insert"
+        $match: {
+          company,
+          paymentAmount: { $gt: 0 }
         }
+      },
+      {
+        $project: {
+          _id: 0,
+          invoiceId: { $toString: "$_id" },
+          referenceNo: "$invoiceDetail.invoiceNO",
+          invoiceDate: "$invoiceDetail.invoiceDate",
+          customerId: "$buyerDetail.customer",
+          customerName: "$buyerDetail.name",
+          branch: "$buyerDetail.branch",
+          branchLabel: "$buyerDetail.label",
+          invoiceAmount: {
+            $convert: {
+              input: "$goodsDescription.Total",
+              to: "double",
+              onError: null,
+              onNull: null
+            }
+          },
+          paymentDate: "$date",
+          paymentAmount: 1,
+          duePayment: 1,
+          mode: 1,
+          transactionRef: {
+            $ifNull: ["$referenceNo", null]
+          },
+          paid: 1
+        }
+      },
+      {
+        $sort: { paymentDate: -1 }
       }
     ]).toArray();
 
-    res.status(200).send("✅ Invoices merged successfully");
-  } catch (err) {
-    console.error(err);
-    res.status(500).send("❌ Error copying invoices");
+    res.status(200).json(payments);
+  } catch (error) {
+    console.error("❌ Server Error:", error);
+    res.status(500).json({ error: "Server error" });
   }
 });
+
+
+router.post("/duplicate/all", async (req, res) => {
+  const TARGET_DB = "AEDB_dev";
+  const results = [];
+
+  try {
+    // Prevent accidental copying from the wrong database
+    if (db.databaseName !== "AEDB") {
+      throw new Error("Source database must be AEDB");
+    }
+
+    const collections = await db.listCollections({
+      type: "collection"
+    }).toArray();
+
+    for (const collection of collections) {
+      const collectionName = collection.name;
+
+      // Skip system collections
+      if (collectionName.startsWith("system.")) {
+        continue;
+      }
+
+
+      await db.collection(collectionName).aggregate([
+        { $match: {} },
+        {
+          $out: {
+            db: TARGET_DB,
+            coll: collectionName
+          }
+        }
+      ]).toArray();
+
+      results.push({
+        collection: collectionName,
+        status: "success"
+      });
+
+      console.log(`Copied ${collectionName}`);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "All collections copied successfully",
+      source: db.databaseName,
+      destination: TARGET_DB,
+      totalCollections: results.length,
+      collections: results
+    });
+
+  } catch (err) {
+    console.error(err);
+
+    res.status(500).json({
+      success: false,
+      message: err.message,
+      completedCollections: results
+    });
+  }
+});
+
 export default router;
