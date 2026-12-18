@@ -26,7 +26,6 @@ const connectToDB = async () => {
       { company: 1, poNumber: 1 },
       { unique: true }
     );
-console.log("Connected DB:", db.databaseName);
     console.log("✅ Connected to MongoDB");
   } catch (err) {
     console.error("❌ MongoDB connection error:", err);
@@ -34,4 +33,4 @@ console.log("Connected DB:", db.databaseName);
   }
 };
 
-export { connectToDB, db };
+export { connectToDB, db, client  };
