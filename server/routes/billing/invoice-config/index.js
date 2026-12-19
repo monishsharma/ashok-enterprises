@@ -342,7 +342,13 @@ router.get("/invoice/list/unpaid", async (req, res) => {
 
     let monthly = [];
     let yearly = [];
-
+    const unpaidFilter = {
+      company,
+      paid: false,
+      paymentStatus: {
+        $nin: ["CLEARED", "PDC_RECEIVED"]
+      }
+    };
     // ----------------------------------------------------
     // ✅ 1. MONTHLY UNPAID (only if month is passed)
     // ----------------------------------------------------
@@ -354,8 +360,7 @@ router.get("/invoice/list/unpaid", async (req, res) => {
 
       monthly = await invoiceCollection
         .find({
-          company,
-          paid: false,
+          ...unpaidFilter,
           invoiceDate: { $gte: startDateMonth, $lt: endDateMonth },
         })
         .toArray();
@@ -369,8 +374,7 @@ router.get("/invoice/list/unpaid", async (req, res) => {
     const fyEnd = new Date(selectedYear + 1, 2, 31, 23, 59, 59); // Mar 31 next year
     yearly = await invoiceCollection
       .find({
-        company,
-        paid: false,
+        ...unpaidFilter,
         invoiceDate: { $gte: fyStart, $lte: fyEnd },
       })
       .toArray();
@@ -784,6 +788,9 @@ router.post("/generate-csv", async (req, res) => {
         .find({
           company,
           paid: false,
+          paymentStatus: {
+            $nin: ["CLEARED", "PDC_RECEIVED"]
+        },
           invoiceDate: { $gte: unpaidInvoicestartDate, $lte: unpaidInvoiceEndDate },
         })
         .toArray();
