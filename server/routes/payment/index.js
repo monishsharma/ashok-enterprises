@@ -7,7 +7,7 @@ const router = express.Router();
 
 router.get("/", async (req, res) => {
     try {
-        const { company, month, year, status, search, customerId  } = req.query;
+        const { company, month, year, status, search, customerId } = req.query;
 
         const searchTerm = typeof search === "string"
             ? search.trim()
@@ -216,10 +216,12 @@ router.delete("/delete/entry/:invoiceId", async (req, res) => {
 
 export default router;
 
-
 router.get("/imports", async (req, res) => {
     try {
-        const { financialYear } = req.query;
+        const { financialYear, search } = req.query;
+
+        const searchTerm =
+            typeof search === "string" ? search.trim() : "";
 
         const filter = {
             company: "ASHOK"
@@ -234,27 +236,87 @@ router.get("/imports", async (req, res) => {
                 });
             }
 
-            const startDate = new Date(
-                Date.UTC(year, 3, 1)
+            // Apply financial year only when search is inactive
+            if (!searchTerm) {
+                const startDate = new Date(
+                    Date.UTC(year, 3, 1)
+                );
+
+                const endDate = new Date(
+                    Date.UTC(year + 1, 3, 1)
+                );
+
+                // Convert IST boundaries to UTC
+                startDate.setUTCMinutes(
+                    startDate.getUTCMinutes() - 330
+                );
+
+                endDate.setUTCMinutes(
+                    endDate.getUTCMinutes() - 330
+                );
+
+                filter.importedAt = {
+                    $gte: startDate,
+                    $lt: endDate
+                };
+            }
+        }
+
+        if (searchTerm) {
+            const escapedSearch = searchTerm.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                "\\$&"
             );
 
-            const endDate = new Date(
-                Date.UTC(year + 1, 3, 1)
+            const isNumeric = /^\d+$/.test(searchTerm);
+
+            const invoiceRegex = isNumeric
+                ? `-${escapedSearch}$`
+                : escapedSearch;
+
+            // Find uploads containing matching invoices
+            const matchingImports = await db
+                .collection("payments")
+                .aggregate([
+                    {
+                        $match: {
+                            company: "ASHOK",
+                            importId: {
+                                $exists: true,
+                                $ne: null
+                            },
+                            "invoices.invoiceNo": {
+                                $regex: invoiceRegex,
+                                $options: "i"
+                            }
+                        }
+                    },
+                    {
+                        $group: {
+                            _id: "$importId"
+                        }
+                    }
+                ])
+                .toArray();
+
+            const matchingImportIds = matchingImports.map(
+                (item) => item._id
             );
 
-            // Convert IST boundaries to UTC
-            startDate.setUTCMinutes(
-                startDate.getUTCMinutes() - 330
-            );
-
-            endDate.setUTCMinutes(
-                endDate.getUTCMinutes() - 330
-            );
-
-            filter.importedAt = {
-                $gte: startDate,
-                $lt: endDate
-            };
+            // Match either filename or associated invoice
+            filter.$or = [
+                {
+                    fileName: {
+                        $regex: escapedSearch,
+                        $options: "i"
+                    }
+                },
+                {
+                    _id: {
+                        $in: matchingImportIds
+                    }
+                }
+            ];
         }
 
         const uploadHistory = await db
@@ -280,58 +342,57 @@ router.get("/imports", async (req, res) => {
 });
 
 router.get("/imports/:importId", async (req, res) => {
-    console.log("Import details route hit:", req.params);
-  try {
-    const { importId } = req.params;
+    try {
+        const { importId } = req.params;
 
-    if (!ObjectId.isValid(importId)) {
-      return res.status(400).json({
-        error: "Invalid import ID",
-      });
-    }
-
-    const importObjectId = new ObjectId(importId);
-
-    const importDetails = await db
-      .collection("paymentImports")
-      .findOne(
-        {
-          _id: importObjectId,
-          company: "ASHOK",
-        },
-        {
-          projection: { fileHash: 0 },
+        if (!ObjectId.isValid(importId)) {
+            return res.status(400).json({
+                error: "Invalid import ID",
+            });
         }
-      );
 
-    if (!importDetails) {
-      return res.status(404).json({
-        error: "Import not found",
-      });
+        const importObjectId = new ObjectId(importId);
+
+        const importDetails = await db
+            .collection("paymentImports")
+            .findOne(
+                {
+                    _id: importObjectId,
+                    company: "ASHOK",
+                },
+                {
+                    projection: { fileHash: 0 },
+                }
+            );
+
+        if (!importDetails) {
+            return res.status(404).json({
+                error: "Import not found",
+            });
+        }
+
+        const payments = await db
+            .collection("payments")
+            .find({
+                company: "ASHOK",
+                importId: importObjectId,
+            })
+            .sort({ paymentDate: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            importDetails,
+            payments,
+            total: payments.length,
+        });
+
+    } catch (error) {
+        console.error("Import details error:", error);
+
+        return res.status(500).json({
+            error: "Failed to fetch import details",
+        });
     }
-
-    const payments = await db
-      .collection("payments")
-      .find({
-        company: "ASHOK",
-        importId: importObjectId,
-      })
-      .sort({ paymentDate: -1 })
-      .toArray();
-
-    return res.status(200).json({
-      importDetails,
-      payments,
-      total: payments.length,
-    });
-
-  } catch (error) {
-    console.error("Import details error:", error);
-
-    return res.status(500).json({
-      error: "Failed to fetch import details",
-    });
-  }
 });
 
 router.get("/invoice/:invoiceId", async (req, res) => {
