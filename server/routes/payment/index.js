@@ -7,7 +7,11 @@ const router = express.Router();
 
 router.get("/", async (req, res) => {
     try {
-        const { company, month, year, status } = req.query;
+        const { company, month, year, status, search, customerId  } = req.query;
+
+        const searchTerm = typeof search === "string"
+            ? search.trim()
+            : "";
 
         const monthFilter = getPaymentMonthFilter({
             company, month, year
@@ -15,7 +19,13 @@ router.get("/", async (req, res) => {
 
         const [payments, clearedSummary, pdcSummary] =
             await Promise.all([
-                fetchPayments(db, { company, monthFilter, status }),
+                fetchPayments(db, {
+                    company,
+                    monthFilter,
+                    status,
+                    search: searchTerm,
+                    customerId
+                }),
                 getClearedSummary(db, monthFilter),
                 getPdcSummary(db, company)
             ]);
@@ -322,4 +332,38 @@ router.get("/imports/:importId", async (req, res) => {
       error: "Failed to fetch import details",
     });
   }
+});
+
+router.get("/invoice/:invoiceId", async (req, res) => {
+    try {
+        const { invoiceId } = req.params;
+
+        if (!ObjectId.isValid(invoiceId)) {
+            return res.status(400).json({
+                error: "Invalid invoice ID"
+            });
+        }
+
+        const payments = await db.collection("payments")
+            .find({
+                "invoices.invoiceId": new ObjectId(invoiceId)
+            })
+            .sort({
+                paymentDate: -1,
+                createdAt: -1
+            })
+            .toArray();
+
+        return res.status(200).json({
+            payments,
+            total: payments.length
+        });
+
+    } catch (error) {
+        console.error("Get invoice payments error:", error);
+
+        return res.status(500).json({
+            error: error.message
+        });
+    }
 });

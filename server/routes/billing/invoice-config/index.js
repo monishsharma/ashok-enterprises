@@ -391,74 +391,91 @@ router.get("/invoice/list/unpaid", async (req, res) => {
 });
 
 router.get("/invoice/list/:company", async (req, res) => {
-  const company = req.params.company;
-  const page = parseInt(req.query.page) || 1; // default to page 1
-  const limit = parseInt(req.query.limit) || 10; // default to 10 items per page
-  const skip = (page - 1) * limit;
-  const { month, year } = req.query;
-  let query = { company: company };
-  // If month and year are provided, add date filtering
+  const { company } = req.params;
+
+  const page = parseInt(req.query.page) || 1;
+  const limit = parseInt(req.query.limit) || 10;
+
+  const {
+    month,
+    year,
+    customerId,
+    branchId,
+    eligibleForPayment
+  } = req.query;
+
+  const query = { company };
+
+  // Month and year filter
   if (month && year) {
     const startDate = new Date(`${year}-${month}-01`);
     const endDate = new Date(startDate);
+
     endDate.setMonth(endDate.getMonth() + 1);
-    query.invoiceDate = { $gte: startDate, $lt: endDate };
+
+    query.invoiceDate = {
+      $gte: startDate,
+      $lt: endDate
+    };
   }
+
+  // Customer filter
+  if (customerId) {
+    query["buyerDetail.customer"] = customerId;
+  }
+
+  // Branch filter
+  if (branchId) {
+    query["buyerDetail.branch"] = branchId;
+  }
+
+  // Eligible invoices for payment
+  if (eligibleForPayment === "true") {
+    query.paid = { $ne: true };
+
+    query.paymentStatus = {
+      $nin: ["PDC_RECEIVED", "CLEARED"]
+    };
+  }
+
   try {
     const invoiceCollection = db.collection(collectionName);
 
     const totalCount = await invoiceCollection.countDocuments(query);
+
     const invoiceList = await invoiceCollection
       .find(query)
-      // .sort({ "invoiceDetail.invoiceNO": -1 })
-      // .skip(skip)
-      // .limit(limit)
       .toArray();
-    if (!invoiceList || invoiceList.length === 0) {
-      return res.status(404).json({ error: "No invoices found" });
+
+    if (!invoiceList.length && eligibleForPayment !== "true") {
+      return res.status(404).json({
+        error: "No invoices found"
+      });
     }
 
     const sortedInvoices = invoiceList.sort((a, b) => {
-      const aNum = parseInt(a.invoiceDetail.invoiceNO.split("-").pop()) || 0;
-      const bNum = parseInt(b.invoiceDetail.invoiceNO.split("-").pop()) || 0;
-      return bNum - aNum; // descending order
+      const aNum =
+        parseInt(a.invoiceDetail.invoiceNO.split("-").pop()) || 0;
+
+      const bNum =
+        parseInt(b.invoiceDetail.invoiceNO.split("-").pop()) || 0;
+
+      return bNum - aNum;
     });
 
-    // const billDates = [...new Set(invoiceList.map(inv => {
-    //   const date = new Date(inv.invoiceDate);
-    //   return date.toISOString().split('T')[0];
-    // }))];
-
-    const paginatedInvoices = sortedInvoices;
-    // const paginatedInvoices = sortedInvoices.slice(skip, skip + limit);
-
-    res.status(200).json({
-      data: paginatedInvoices,
+    return res.status(200).json({
+      data: sortedInvoices,
       currentPage: page,
-      // billDates,
       totalPages: Math.ceil(totalCount / limit),
-      totalItems: totalCount,
+      totalItems: totalCount
     });
+
   } catch (error) {
     console.error("❌ Server Error:", error);
-    res.status(500).json({ error: "Server error" });
-  }
-});
 
-router.get("/invoice/:id", async (req, res) => {
-  const id = new ObjectId(req.params.id);
-  try {
-    const invoiceCollection = await db
-      .collection(collectionName)
-      .findOne({ _id: id });
-    if (!invoiceCollection) {
-      return res.status(404).json({ error: "invoice not found" });
-    }
-
-    res.status(200).json(invoiceCollection);
-  } catch (error) {
-    console.error("❌ Server Error:", error);
-    res.status(500).json({ error: "Server error" });
+    return res.status(500).json({
+      error: "Server error"
+    });
   }
 });
 

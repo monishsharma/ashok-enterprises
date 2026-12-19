@@ -702,14 +702,44 @@ export const getPaymentMonthFilter = ({ company, month, year }) => {
     return filter;
 };
 
-export const fetchPayments = async (db, { company, monthFilter, status }) => {
+export const fetchPayments = async (
+    db,
+    { company, monthFilter, status, search = "", customerId  }
+) => {
 
-    const filter = status === "PDC_RECEIVED"
-        ? { company, status }
-        : {
-            ...monthFilter,
-            ...(status && { status })
+    const searchTerm = search.trim();
+
+    const filter =
+        status === "PDC_RECEIVED" || searchTerm
+            ? {
+                company,
+                ...(status && { status })
+            }
+            : {
+                ...monthFilter,
+                ...(status && { status })
+            };
+
+    if (searchTerm) {
+        const escapedSearch = searchTerm.replace(
+            /[.*+?^${}()|[\]\\]/g,
+            "\\$&"
+        );
+
+        const regex = {
+            $regex: escapedSearch,
+            $options: "i"
         };
+
+        filter.$or = [
+            { "invoices.invoiceNo": regex },
+            { referenceNo: regex }
+        ];
+    }
+
+    if (customerId) {
+        filter.customerId = customerId;
+    }
 
     return db.collection("payments")
         .find(filter)
