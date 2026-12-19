@@ -483,6 +483,23 @@ router.get("/invoice/list/:company", async (req, res) => {
   }
 });
 
+router.get("/invoice/:id", async (req, res) => {
+  const id = new ObjectId(req.params.id);
+  try {
+    const invoiceCollection = await db
+      .collection(collectionName)
+      .findOne({ _id: id });
+    if (!invoiceCollection) {
+      return res.status(404).json({ error: "invoice not found" });
+    }
+
+    res.status(200).json(invoiceCollection);
+  } catch (error) {
+    console.error("❌ Server Error:", error);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
 router.get("/vendor/:id", async (req, res) => {
   try {
     const vendorId = new ObjectId(req.params.id);
