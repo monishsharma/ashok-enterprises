@@ -681,17 +681,43 @@ export const saveManualPayment = async ({
     }
 };
 
-export const getPaymentMonthFilter = ({ company, month, year }) => {
+export const getPaymentMonthFilter = ({
+    company,
+    month,
+    year,
+    financialYear
+}) => {
     const filter = { company };
 
-    if (month && year) {
-        const dateRange = {
-            $gte: new Date(Date.UTC(Number(year), Number(month) - 1, 1)),
-            $lt: new Date(Date.UTC(Number(year), Number(month), 1))
-        };
+    let dateRange = null;
 
+    // Monthly filter
+    if (month && year) {
+        dateRange = {
+            $gte: new Date(
+                Date.UTC(Number(year), Number(month) - 1, 1)
+            ),
+            $lt: new Date(
+                Date.UTC(Number(year), Number(month), 1)
+            )
+        };
+    }
+
+    // Financial year filter (April to March)
+    else if (financialYear) {
+        const fy = Number(financialYear);
+
+        dateRange = {
+            $gte: new Date(Date.UTC(fy, 3, 1)),
+            $lt: new Date(Date.UTC(fy + 1, 3, 1))
+        };
+    }
+
+    if (dateRange) {
         filter.$or = [
-            { paymentDate: dateRange },
+            {
+                paymentDate: dateRange
+            },
             {
                 paymentDate: null,
                 legacyRecordedAt: dateRange
@@ -978,4 +1004,41 @@ export const updatePaymentStatus = async (
     } finally {
         await session.endSession();
     }
+};
+
+export const getDueSummary = async (db, company) => {
+    const [result] = await db.collection("invoices").aggregate([
+        {
+            $match: {
+                company,
+                paid: { $ne: true },
+                paymentStatus: {
+                    $nin: ["CLEARED", "PDC_RECEIVED"]
+                }
+            }
+        },
+        {
+            $group: {
+                _id: null,
+                totalDue: {
+                    $sum: {
+                        $convert: {
+                            input: "$goodsDescription.Total",
+                            to: "double",
+                            onError: 0,
+                            onNull: 0
+                        }
+                    }
+                },
+                unpaidInvoiceCount: {
+                    $sum: 1
+                }
+            }
+        }
+    ]).toArray();
+
+    return {
+        totalDue: Math.round((result?.totalDue || 0) * 100) / 100,
+        unpaidInvoiceCount: result?.unpaidInvoiceCount || 0
+    };
 };

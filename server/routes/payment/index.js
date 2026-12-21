@@ -1,23 +1,34 @@
 import express from "express";
 import { db, client } from "../../db/connection.js";
-import { fetchManualPaymentInvoices, fetchPayments, findExistingManualPayments, getClearedSummary, getPaymentMonthFilter, getPdcSummary, prepareManualInvoiceUpdates, prepareManualPaymentDocument, saveManualPayment, updatePaymentStatus } from "../../helper/paymentHelper.js";
+import { fetchManualPaymentInvoices, fetchPayments, findExistingManualPayments, getClearedSummary, getDueSummary, getPaymentMonthFilter, getPdcSummary, prepareManualInvoiceUpdates, prepareManualPaymentDocument, saveManualPayment, updatePaymentStatus } from "../../helper/paymentHelper.js";
 import { ObjectId } from "mongodb";
 
 const router = express.Router();
 
 router.get("/", async (req, res) => {
     try {
-        const { company, month, year, status, search, customerId } = req.query;
+        const {
+            company,
+            month,
+            year,
+            financialYear,
+            status,
+            search,
+            customerId
+        } = req.query;
 
         const searchTerm = typeof search === "string"
             ? search.trim()
             : "";
 
         const monthFilter = getPaymentMonthFilter({
-            company, month, year
+            company,
+            month,
+            year,
+            financialYear
         });
 
-        const [payments, clearedSummary, pdcSummary] =
+        const [payments, clearedSummary, pdcSummary, dueSummary] =
             await Promise.all([
                 fetchPayments(db, {
                     company,
@@ -27,7 +38,8 @@ router.get("/", async (req, res) => {
                     customerId
                 }),
                 getClearedSummary(db, monthFilter),
-                getPdcSummary(db, company)
+                getPdcSummary(db, company),
+                getDueSummary(db, company)
             ]);
 
         return res.status(200).json({
@@ -35,7 +47,8 @@ router.get("/", async (req, res) => {
             total: payments.length,
             summary: {
                 ...clearedSummary,
-                ...pdcSummary
+                ...pdcSummary,
+                ...dueSummary
             }
         });
 
@@ -425,6 +438,342 @@ router.get("/invoice/:invoiceId", async (req, res) => {
 
         return res.status(500).json({
             error: error.message
+        });
+    }
+});
+
+router.delete("/:paymentId", async (req, res) => {
+    const { paymentId } = req.params;
+
+    if (!ObjectId.isValid(paymentId)) {
+        return res.status(400).json({
+            error: "Invalid payment ID"
+        });
+    }
+
+    const session = client.startSession();
+
+    try {
+        let deletedInvoiceCount = 0;
+
+        await session.withTransaction(async () => {
+            const paymentCollection = db.collection("payments");
+            const invoiceCollection = db.collection("invoices");
+
+            const throwError = (message, statusCode = 400) => {
+                const error = new Error(message);
+                error.statusCode = statusCode;
+                throw error;
+            };
+
+            // 1. Fetch payment
+            const payment = await paymentCollection.findOne(
+                {
+                    _id: new ObjectId(paymentId)
+                },
+                { session }
+            );
+
+            if (!payment) {
+                throwError("Payment not found", 404);
+            }
+
+            // 2. Protect imported payments
+            if (payment.source !== "MANUAL" || payment.importId) {
+                throwError("Only manual payments can be deleted");
+            }
+
+            // 3. Validate payment status
+            if (
+                !["CLEARED", "PDC_RECEIVED"].includes(payment.status)
+            ) {
+                throwError("Payment cannot be deleted");
+            }
+
+            // 4. Get associated invoice IDs
+            const invoiceIds = [
+                ...new Set(
+                    (payment.invoices || []).map((invoice) =>
+                        String(invoice.invoiceId)
+                    )
+                )
+            ].map((id) => new ObjectId(id));
+
+            if (!invoiceIds.length) {
+                throwError("No invoices associated with this payment");
+            }
+
+            // 5. Lock associated invoices
+            const lockResult = await invoiceCollection.updateMany(
+                {
+                    _id: { $in: invoiceIds },
+                    company: payment.company
+                },
+                {
+                    $inc: {
+                        paymentVersion: 1
+                    }
+                },
+                { session }
+            );
+
+            if (lockResult.matchedCount !== invoiceIds.length) {
+                throwError(
+                    "One or more associated invoices were not found",
+                    409
+                );
+            }
+
+            // 6. Check for other active payments
+            const existingPayment = await paymentCollection.findOne(
+                {
+                    _id: { $ne: payment._id },
+                    "invoices.invoiceId": {
+                        $in: invoiceIds
+                    },
+                    status: {
+                        $in: ["CLEARED", "PDC_RECEIVED"]
+                    }
+                },
+                { session }
+            );
+
+            if (existingPayment) {
+                throwError(
+                    "One or more invoices have another active payment",
+                    409
+                );
+            }
+
+            // 7. Reset all associated invoices
+            const updateResult = await invoiceCollection.updateMany(
+                {
+                    _id: { $in: invoiceIds },
+                    company: payment.company
+                },
+                {
+                    $set: {
+                        paid: false,
+                        paymentAmount: 0,
+                        duePayment: 0,
+                        bulkUpload: false,
+                        paymentStatus: "PENDING"
+                    },
+                    $unset: {
+                        paymentDate: "",
+                        paymentMode: "",
+                        referenceNo: ""
+                    }
+                },
+                { session }
+            );
+
+            if (updateResult.matchedCount !== invoiceIds.length) {
+                throwError("Failed to reset associated invoices", 409);
+            }
+
+            // 8. Delete payment
+            const deleteResult = await paymentCollection.deleteOne(
+                {
+                    _id: payment._id
+                },
+                { session }
+            );
+
+            if (deleteResult.deletedCount !== 1) {
+                throwError("Failed to delete payment", 409);
+            }
+
+            deletedInvoiceCount = invoiceIds.length;
+        });
+
+        return res.status(200).json({
+            message: "Payment deleted successfully",
+            paymentId,
+            affectedInvoices: deletedInvoiceCount
+        });
+
+    } catch (error) {
+        console.error("Delete payment error:", error);
+
+        return res.status(error.statusCode || 500).json({
+            error: error.statusCode
+                ? error.message
+                : "Failed to delete payment"
+        });
+
+    } finally {
+        await session.endSession();
+    }
+});
+
+router.get("/due", async (req, res) => {
+    const {
+        company,
+        financialYear,
+        month,
+        year,
+        customerId,
+        search
+    } = req.query;
+
+    if (!["ASHOK", "PADMA"].includes(company)) {
+        return res.status(400).json({
+            error: "Invalid company"
+        });
+    }
+
+    try {
+        const invoiceCollection = db.collection("invoices");
+
+        const filter = {
+            company,
+            paid: { $ne: true },
+            paymentStatus: {
+                $nin: ["CLEARED", "PDC_RECEIVED"]
+            }
+        };
+
+        // 1. Customer filter
+        if (customerId) {
+            filter["buyerDetail.customer"] = customerId;
+        }
+
+        // 2. Monthly filter
+        if (month || year) {
+            const selectedMonth = Number(month);
+            const selectedYear = Number(year);
+
+            if (
+                !Number.isInteger(selectedMonth) ||
+                selectedMonth < 1 ||
+                selectedMonth > 12 ||
+                !Number.isInteger(selectedYear) ||
+                selectedYear < 2000 ||
+                selectedYear > 2100
+            ) {
+                return res.status(400).json({
+                    error: "Invalid month or year"
+                });
+            }
+
+            filter.invoiceDate = {
+                $gte: new Date(
+                    Date.UTC(selectedYear, selectedMonth - 1, 1)
+                    - 330 * 60 * 1000
+                ),
+                $lt: new Date(
+                    Date.UTC(selectedYear, selectedMonth, 1)
+                    - 330 * 60 * 1000
+                )
+            };
+        }
+
+        // 3. Financial year filter
+        else if (financialYear) {
+            const fy = Number(financialYear);
+
+            if (
+                !Number.isInteger(fy) ||
+                fy < 2000 ||
+                fy > 2100
+            ) {
+                return res.status(400).json({
+                    error: "Invalid financial year"
+                });
+            }
+
+            filter.invoiceDate = {
+                $gte: new Date(
+                    Date.UTC(fy, 3, 1) - 330 * 60 * 1000
+                ),
+                $lt: new Date(
+                    Date.UTC(fy + 1, 3, 1) - 330 * 60 * 1000
+                )
+            };
+        }
+
+        // 4. Invoice search
+        const searchTerm =
+            typeof search === "string" ? search.trim() : "";
+
+        if (searchTerm) {
+            const escapedSearch = searchTerm.replace(
+                /[.*+?^${}()|[\]\\]/g,
+                "\\$&"
+            );
+
+            const isNumeric = /^\d+$/.test(searchTerm);
+
+            filter["invoiceDetail.invoiceNO"] = {
+                $regex: isNumeric
+                    ? `-${escapedSearch}$`
+                    : escapedSearch,
+                $options: "i"
+            };
+        }
+
+        // 5. Fetch outstanding invoices
+        const invoices = await invoiceCollection
+            .find(filter)
+            .sort({ invoiceDate: 1, _id: 1 })
+            .toArray();
+
+        // 6. Calculate summary
+        const totalDue = invoices.reduce(
+            (sum, invoice) =>
+                sum + Number(invoice.goodsDescription?.Total || 0),
+            0
+        );
+
+        const today = new Date();
+
+        const thirtyDaysAgo = new Date(
+            today.getTime() - 30 * 24 * 60 * 60 * 1000
+        );
+
+        const agedInvoices = invoices.filter((invoice) => {
+            if (!invoice.invoiceDate) return false;
+
+            return new Date(invoice.invoiceDate) < thirtyDaysAgo;
+        });
+
+        const totalDueAbove30Days = agedInvoices.reduce(
+            (sum, invoice) =>
+                sum + Number(invoice.goodsDescription?.Total || 0),
+            0
+        );
+
+        const oldestInvoice = invoices.find(
+            (invoice) => invoice.invoiceDate
+        );
+
+
+        return res.status(200).json({
+            invoices,
+            summary: {
+                totalDue: Math.round(totalDue * 100) / 100,
+
+                unpaidInvoiceCount: invoices.length,
+
+                totalDueAbove30Days:
+                    Math.round(totalDueAbove30Days * 100) / 100,
+
+                unpaidAbove30DaysCount: agedInvoices.length,
+
+                oldestUnpaidInvoiceDate:
+                    oldestInvoice?.invoiceDate || null,
+
+                oldestUnpaidInvoiceNo:
+                    oldestInvoice?.invoiceDetail?.invoiceNO || null
+            }
+        });
+
+    } catch (error) {
+        console.error("Due payments error:", error);
+
+        return res.status(500).json({
+            error: "Failed to fetch due payments"
         });
     }
 });
