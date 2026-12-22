@@ -18,6 +18,7 @@ import { fileURLToPath } from "url";
 import { connectToDB } from "./db/connection.js";
 import verifyToken from "./middleware/auth.js";
 import Config from "./routes/config/index.js";
+import Notification from "./routes/notifications/index.js"
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -48,6 +49,8 @@ const startServer = async () => {
   // app.use("/ledger", Ledger);
   app.use("/config", Config);
   app.use("/payment", Payment);
+  app.use("/notifications", Notification);
+
 
   app.get("/health", (req, res) => {
     res.send("OK");
