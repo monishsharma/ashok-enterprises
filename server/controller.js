@@ -1,16 +1,16 @@
-import {getTodayDate} from "./helper/server-today-date.js";
-import {db} from "./db/connection.js"
+import { getTodayDate } from "./helper/server-today-date.js";
+import { db } from "./db/connection.js"
 
-export const cron = async() => {
+export const cron = async () => {
 
     const collectionName = process.env.NODE_ENV === "dev" ? "attendance" : "employeeDetails"
-      //code for the automated task
+    //code for the automated task
     try {
 
         // Access the collection
         const collection = db.collection(collectionName);
         const today = new Date();
-        const{monthName, year} = getTodayDate();
+        const { monthName, year } = getTodayDate();
         const tomorrow = new Date(today);
         tomorrow.setDate(today.getDate() + 1);
 
@@ -28,7 +28,14 @@ export const cron = async() => {
         };
 
         // Update attendance for all employees
-        await collection.updateMany({}, { $push: { attendance: attendanceObj } });
+        await collection.updateMany(
+            {
+                "attendance.date": { $ne: attendanceObj.date }
+            },
+            {
+                $push: { attendance: attendanceObj }
+            }
+        );
 
         console.log('Attendance updated successfully for all employees.');
     } catch (err) {

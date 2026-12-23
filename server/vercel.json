@@ -21,7 +21,7 @@
         },
         {
             "path": "/biometric/cron",
-            "schedule": "0 18 * * *"
+            "schedule": "30 15 * * *"
         }
     ]
 }

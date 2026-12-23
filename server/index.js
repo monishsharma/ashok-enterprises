@@ -12,7 +12,7 @@ import Transaction from "./routes/transaction/index.js"
 import ASN from "./routes/ASN/index.js"
 import Payment from "./routes/payment/index.js"
 import { cron } from "./controller.js";
-// import {fetchETimeOfficeDataCron} from "./eTimeOfficeCron.js"
+import { fetchETimeOfficeDataCron } from "./eTimeOfficeCron.js"
 import path from "path";
 import { fileURLToPath } from "url";
 import { connectToDB } from "./db/connection.js";
@@ -36,7 +36,18 @@ const startServer = async () => {
   app.use(express.static(path.join(__dirname, 'public')));
 
   app.use("/cron", cron);
-  //app.use("/biometric/cron", fetchETimeOfficeDataCron)
+  app.get("/biometric/cron", async (req, res) => {
+    try {
+      const result = await fetchETimeOfficeDataCron();
+
+      return res.status(200).json(result);
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        message: err.message,
+      });
+    }
+  });
   app.use("/employee", Employee);
   app.use("/attendance", Attendance);
 
