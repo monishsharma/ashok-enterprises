@@ -40,6 +40,10 @@ import { checkExistingInvoice, createLedger, createTransaction, updateInvoiceNum
 import { injectId } from "../../../helper/vendor.js";
 import { sealTemplate } from "../../../helper/sealTemplate.js";
 import { addB2BSheet, addHsnSheet } from "../../../helper/gst-report-helper.js";
+import {
+    generatePdf,
+    sendPdfResponse
+} from "../../../helper/pdf.js";
 
 import {
   decodePaymentFile,
@@ -59,32 +63,10 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Puppeteer config
-let browser;
-let isProduction = process.env.NODE_ENV === "prod";
+
 const collectionName = "invoices";
 // const collectionName = isProduction ? "invoices" : "invoicesCopy";
 
-async function getBrowser() {
-  if (browser) return browser;
-
-  if (isProduction) {
-    const puppeteer = (await import("puppeteer-core")).default;
-    const chromium = (await import("@sparticuz/chromium")).default;
-
-    browser = await puppeteer.launch({
-      args: chromium.args,
-      defaultViewport: chromium.defaultViewport,
-      executablePath: await chromium.executablePath(),
-      headless: chromium.headless,
-    });
-  } else {
-    const puppeteer = (await import("puppeteer")).default;
-    browser = await puppeteer.launch();
-  }
-
-  return browser;
-}
 
 const toWords = new ToWords({
   localeCode: "en-IN",
@@ -653,84 +635,111 @@ router.patch("/update/invoice/:id", async (req, res) => {
 });
 
 router.get("/generate-pdf/:id/:downloadOriginal", async (req, res) => {
-  const browser = await getBrowser();
-  const page = await browser.newPage();
   const downloadOriginal = req.params.downloadOriginal === "true";
   const { id } = req.params;
-
 
   try {
     const data = await db
       .collection(collectionName)
       .findOne({ _id: new ObjectId(id) });
-    const appConfig = await db.collection("config").findOne({})
-    if (!data) return res.status(404).send("Invoice not found");
+
+    if (!data) {
+      return res.status(404).send("Invoice not found");
+    }
+
+    const appConfig = await db.collection("config").findOne({});
+
     const companyType = data.company || "ASHOK";
-    const img = companyType === "ASHOK" ? "ashok.png" : "padma1.png";
+    const isCompanyAshok = companyType === "ASHOK";
+
+    const img = isCompanyAshok ? "ashok.png" : "padma1.png";
+
     const bankDetail =
       companyType === "PADMA"
         ? `
-        <ul style="margin: 0; text-align: left; padding-left: 20px; list-style-type: decimal; line-height: 1.5;">
-        <li>HDFC Bank (Kanti Nagar Gwalior, MP, 474002)<br />A/C NO: 50200047766504 <br/> IFSC CODE: HDFC0009437</li>
-        <li>Goods once sold will not be back</li>
-        <li>Subject to Gwalior jurisdiction only</li>
-        </ul>`
+          <ul style="margin: 0; text-align: left; padding-left: 20px; list-style-type: decimal; line-height: 1.5;">
+            <li>
+              HDFC Bank (Kanti Nagar Gwalior, MP, 474002)
+              <br />
+              A/C NO: 50200047766504
+              <br />
+              IFSC CODE: HDFC0009437
+            </li>
+            <li>Goods once sold will not be back</li>
+            <li>Subject to Gwalior jurisdiction only</li>
+          </ul>
+        `
         : `
-        <ul style="margin: 0; text-align: left; padding-left: 20px; list-style-type: decimal; line-height: 1.5;">
-        <li>STATE BANK OF INDIA (SME BRANCH PATANKAR BAZAR LASHKAR)<br />A/C NO: 63008044566 <br/> IFSC CODE: SBIN0030119</li>
-        <li>Goods once sold will not be back</li>
-        <li>Subject to Gwalior jurisdiction only</li>
-        </ul>`;
+          <ul style="margin: 0; text-align: left; padding-left: 20px; list-style-type: decimal; line-height: 1.5;">
+            <li>
+              STATE BANK OF INDIA (SME BRANCH PATANKAR BAZAR LASHKAR)
+              <br />
+              A/C NO: 63008044566
+              <br />
+              IFSC CODE: SBIN0030119
+            </li>
+            <li>Goods once sold will not be back</li>
+            <li>Subject to Gwalior jurisdiction only</li>
+          </ul>
+        `;
 
+    // Logo
     const logoPath = path.join(__dirname, img);
     const imageBuffer = fs.readFileSync(logoPath);
     const base64Image = imageBuffer.toString("base64");
-    const mimeType = "image/png"; // or jpg if it's jpeg
-    const logoDataURI = `data:${mimeType};base64,${base64Image}`;
+
+    const logoDataURI = `data:image/png;base64,${base64Image}`;
+
+    // Amount in words
     const amountInWords = `Indian Rupees  ${convertAmountToWords(
-      data.goodsDescription.Total,
+      data.goodsDescription.Total
     )}`;
+
+    // Invoice height configuration
     const invoiceHeightData = appConfig.data.pdfConfig.values;
+
     const ashokInvoiceHeight = invoiceHeightData[0];
     const padmaInvoiceHeight = invoiceHeightData[1];
-    const date = new Date(data.invoiceDetail.invoiceDate);
-    const formattedDate = `${String(date.getDate()).padStart(2, "0")}-${String(
-      date.getMonth() + 1,
-    ).padStart(2, "0")}-${date.getFullYear()}`;
+
     const returnHeight = () => {
-      if (data.company === "ASHOK") {
-        if (req.params.downloadOriginal) return `${ashokInvoiceHeight.originalHeight}px`;
-        return `${ashokInvoiceHeight.duplicateHeight}px`;
+      if (isCompanyAshok) {
+        return downloadOriginal
+          ? `${ashokInvoiceHeight.originalHeight}px`
+          : `${ashokInvoiceHeight.duplicateHeight}px`;
       }
-      if (data.company === "PADMA") {
-        if (req.params.downloadOriginal) return `${padmaInvoiceHeight.originalHeight}px`;
-        return `${padmaInvoiceHeight.duplicateHeight}px`;
-      }
+
+      return downloadOriginal
+        ? `${padmaInvoiceHeight.originalHeight}px`
+        : `${padmaInvoiceHeight.duplicateHeight}px`;
     };
-    const getSealLogoTopValue = () => {
-      if (data.company === "ASHOK") {
-        if (downloadOriginal) return "22.5%";
-        return "20%";
-      }
-      if (data.company === "PADMA") {
-        if (downloadOriginal) return "20%";
-        return "20%";
-      }
-    };
+
+    // Invoice date
+    const date = new Date(data.invoiceDetail.invoiceDate);
+
+    const formattedDate = `${String(date.getDate()).padStart(
+      2,
+      "0"
+    )}-${String(date.getMonth() + 1).padStart(
+      2,
+      "0"
+    )}-${date.getFullYear()}`;
+
+    // Company seal
+    const sealText = isCompanyAshok
+      ? "ASHOK ENTERPRISES"
+      : "PADMA ENGG WORKS";
 
     const sealHtml = sealTemplate({
-      sealText: companyType === "ASHOK" ? "ASHOK ENTERPRISES" : "PADMA ENGG WORKS",
+      sealText,
       city: "GWALIOR"
     });
-    // if (companyType === "PADMA") {
-    //     const { finalItems } = groupItem({ selectedItem: data.goodsDescription.items, selectedCompany: data.company});
-    //     data.goodsDescription.items = finalItems;
-    // }
-    // data.goodsDescription.poDisplay = poDisplay;
-    // data.goodsDescription.poArray = poArray;
 
-    const fileDir = companyType === "ASHOK" ? "./templates/ashokInvoice.ejs" : "./templates/padmaInvoice.ejs";
+    // Select invoice template
+    const fileDir = isCompanyAshok
+      ? "./templates/ashokInvoice.ejs"
+      : "./templates/padmaInvoice.ejs";
 
+    // Generate HTML
     const html = await ejs.renderFile(
       path.join(__dirname, fileDir),
       {
@@ -740,43 +749,36 @@ router.get("/generate-pdf/:id/:downloadOriginal", async (req, res) => {
         logoBase64: logoDataURI,
         bankDetail,
         sealHtml,
-        sealText: companyType === "ASHOK" ? "ASHOK ENTERPRISES" : "PADMA ENGG WORKS",
-        showLogo: req.params.downloadOriginal === "true",
+        sealText,
+        showLogo: downloadOriginal,
         height: returnHeight(),
-        isUniqueVendor: data.buyerDetail.customer == "67ff5f24083de5839961ea7b",
-      },
+        isUniqueVendor:
+          data.buyerDetail.customer == "67ff5f24083de5839961ea7b"
+      }
     );
 
-
-    await page.setContent(html, { waitUntil: "networkidle0" });
-
-    const pdfBuffer = await page.pdf({
+    // Generate PDF using shared utility
+    const pdfBuffer = await generatePdf(html, {
       format: "LEGAL",
       margin: {
-        top: req.params.downloadOriginal ? "6px" : "15px",
+        top: downloadOriginal ? "6px" : "15px",
         bottom: 0,
         left: "10px",
-        right: "10px",
+        right: "10px"
       },
       printBackground: true,
-      scale: 0.9,
+      scale: 0.9
     });
 
-    await page.close(); // don't close browser, just the page
-    const sanitizeFilename = (name) => name.replace(/[\/\\:*?"<>|]/g, "-");
+    // Send PDF response using shared utility
     const invoiceNo = data.invoiceDetail.invoiceNO || "invoice";
-    res.set({
-      "Content-Type": "application/pdf",
-      "Content-Disposition": `attachment; filename=${sanitizeFilename(
-        invoiceNo,
-      )}.pdf`,
-      "Content-Length": pdfBuffer.length,
-    });
 
-    res.send(Buffer.from(pdfBuffer));
+    return sendPdfResponse(res, pdfBuffer, invoiceNo);
+
   } catch (error) {
     console.error("Error generating PDF:", error);
-    res.status(500).send("Internal server error");
+
+    return res.status(500).send("Internal server error");
   }
 });
 
